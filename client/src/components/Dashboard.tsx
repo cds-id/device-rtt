@@ -19,11 +19,29 @@ interface TrackerData {
     timestamp: number;
 }
 
+interface StateTransition {
+    state: string;
+    timestamp: number;
+    duration?: number;
+}
+
+interface DailyStats {
+    onlineTime: number;
+    standbyTime: number;
+    offlineTime: number;
+    sessionCount: number;
+    date: string;
+}
+
 interface DeviceInfo {
     jid: string;
     state: string;
     rtt: number;
     avg: number;
+    sessionDuration?: number;
+    sessionStartTime?: number | null;
+    stateHistory?: StateTransition[];
+    dailyStats?: DailyStats;
 }
 
 interface ContactInfo {

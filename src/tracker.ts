@@ -69,6 +69,46 @@ class TrackerLogger {
 const trackerLogger = new TrackerLogger();
 
 /**
+ * Get today's date string in YYYY-MM-DD format
+ */
+function getTodayDateString(): string {
+    return new Date().toISOString().split('T')[0];
+}
+
+/**
+ * Create fresh daily stats for a new day
+ */
+function createEmptyDailyStats(): DailyStats {
+    return {
+        onlineTime: 0,
+        standbyTime: 0,
+        offlineTime: 0,
+        sessionCount: 0,
+        date: getTodayDateString()
+    };
+}
+
+/**
+ * State transition record for activity timeline
+ */
+export interface StateTransition {
+    state: string;
+    timestamp: number;
+    duration?: number;  // Filled when state ends (milliseconds)
+}
+
+/**
+ * Daily activity statistics
+ */
+export interface DailyStats {
+    onlineTime: number;        // Total milliseconds online today
+    standbyTime: number;       // Total milliseconds standby today
+    offlineTime: number;       // Total milliseconds offline today
+    sessionCount: number;      // Number of online sessions today
+    date: string;              // Date string (YYYY-MM-DD)
+}
+
+/**
  * Metrics tracked per device for activity monitoring
  */
 interface DeviceMetrics {
@@ -77,6 +117,9 @@ interface DeviceMetrics {
     state: string;             // Current device state (Online/Standby/Calibrating/Offline)
     lastRtt: number;           // Most recent RTT measurement
     lastUpdate: number;        // Timestamp of last update
+    sessionStartTime: number | null;    // When current state started
+    stateHistory: StateTransition[];    // History of state changes (last 100)
+    dailyStats: DailyStats;             // Daily aggregated statistics
 }
 
 /**
@@ -425,6 +468,8 @@ export class WhatsAppTracker {
      * @param timeout Time elapsed before timeout
      */
     private markDeviceOffline(jid: string, timeout: number) {
+        const now = Date.now();
+
         // Initialize device metrics if not exists
         if (!this.deviceMetrics.has(jid)) {
             this.deviceMetrics.set(jid, {
@@ -432,17 +477,82 @@ export class WhatsAppTracker {
                 recentRtts: [],
                 state: 'OFFLINE',
                 lastRtt: timeout,
-                lastUpdate: Date.now()
+                lastUpdate: now,
+                sessionStartTime: now,
+                stateHistory: [{ state: 'OFFLINE', timestamp: now }],
+                dailyStats: createEmptyDailyStats()
             });
         } else {
             const metrics = this.deviceMetrics.get(jid)!;
+            const previousState = metrics.state;
+
+            // Record state transition if state changed
+            if (previousState !== 'OFFLINE') {
+                this.recordStateTransition(jid, 'OFFLINE');
+            }
+
             metrics.state = 'OFFLINE';
             metrics.lastRtt = timeout;
-            metrics.lastUpdate = Date.now();
+            metrics.lastUpdate = now;
         }
 
         trackerLogger.info(`\n🔴 Device ${jid} marked as OFFLINE (no CLIENT ACK after ${timeout}ms)\n`);
         this.sendUpdate();
+    }
+
+    /**
+     * Record a state transition and update daily stats
+     * @param jid Device JID
+     * @param newState New state being transitioned to
+     */
+    private recordStateTransition(jid: string, newState: string) {
+        const metrics = this.deviceMetrics.get(jid);
+        if (!metrics) return;
+
+        const now = Date.now();
+        const previousState = metrics.state;
+
+        // Check if we need to reset daily stats for a new day
+        const today = getTodayDateString();
+        if (metrics.dailyStats.date !== today) {
+            metrics.dailyStats = createEmptyDailyStats();
+        }
+
+        // Calculate duration of previous state and update daily stats
+        if (metrics.sessionStartTime !== null) {
+            const duration = now - metrics.sessionStartTime;
+
+            // Update the duration of the last state in history
+            if (metrics.stateHistory.length > 0) {
+                metrics.stateHistory[metrics.stateHistory.length - 1].duration = duration;
+            }
+
+            // Add to daily totals based on previous state
+            if (previousState === 'Online' || previousState.includes('Online')) {
+                metrics.dailyStats.onlineTime += duration;
+            } else if (previousState === 'Standby') {
+                metrics.dailyStats.standbyTime += duration;
+            } else if (previousState === 'OFFLINE') {
+                metrics.dailyStats.offlineTime += duration;
+            }
+        }
+
+        // Count new online session
+        if ((newState === 'Online' || newState.includes('Online')) &&
+            previousState !== 'Online' && !previousState.includes('Online')) {
+            metrics.dailyStats.sessionCount++;
+        }
+
+        // Record the new state transition
+        metrics.stateHistory.push({ state: newState, timestamp: now });
+
+        // Limit history to 100 entries
+        if (metrics.stateHistory.length > 100) {
+            metrics.stateHistory.shift();
+        }
+
+        // Update session start time
+        metrics.sessionStartTime = now;
     }
 
     /**
@@ -451,6 +561,8 @@ export class WhatsAppTracker {
      * @param rtt Round-trip time in milliseconds
      */
     private addMeasurementForDevice(jid: string, rtt: number) {
+        const now = Date.now();
+
         // Initialize device metrics if not exists
         if (!this.deviceMetrics.has(jid)) {
             this.deviceMetrics.set(jid, {
@@ -458,7 +570,10 @@ export class WhatsAppTracker {
                 recentRtts: [],
                 state: 'Calibrating...',
                 lastRtt: rtt,
-                lastUpdate: Date.now()
+                lastUpdate: now,
+                sessionStartTime: now,
+                stateHistory: [{ state: 'Calibrating...', timestamp: now }],
+                dailyStats: createEmptyDailyStats()
             });
         }
 
@@ -503,6 +618,8 @@ export class WhatsAppTracker {
         const metrics = this.deviceMetrics.get(jid);
         if (!metrics) return;
 
+        const previousState = metrics.state;
+
         // If device is marked as OFFLINE (no CLIENT ACK received), keep that state
         // Only change back to Online/Standby if we receive new measurements
         if (metrics.state === 'OFFLINE') {
@@ -522,23 +639,30 @@ export class WhatsAppTracker {
         // Calculate global median and threshold
         let median = 0;
         let threshold = 0;
+        let newState = metrics.state;
 
         if (this.globalRttHistory.length >= 3) {
             const sorted = [...this.globalRttHistory].sort((a, b) => a - b);
             const mid = Math.floor(sorted.length / 2);
             median = sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 
-
             threshold = median * 0.9;
 
             if (movingAvg < threshold) {
-                metrics.state = 'Online';
+                newState = 'Online';
             } else {
-                metrics.state = 'Standby';
+                newState = 'Standby';
             }
         } else {
-            metrics.state = 'Calibrating...';
+            newState = 'Calibrating...';
         }
+
+        // Record state transition if state changed
+        if (newState !== previousState) {
+            this.recordStateTransition(jid, newState);
+        }
+
+        metrics.state = newState;
 
         // Normal mode: Formatted output
         trackerLogger.formatDeviceState(jid, metrics.lastRtt, movingAvg, median, threshold, metrics.state);
@@ -551,15 +675,47 @@ export class WhatsAppTracker {
      * Send update to client with current tracking data
      */
     private sendUpdate() {
-        // Build devices array
-        const devices = Array.from(this.deviceMetrics.entries()).map(([jid, metrics]) => ({
-            jid,
-            state: metrics.state,
-            rtt: metrics.lastRtt,
-            avg: metrics.recentRtts.length > 0
-                ? metrics.recentRtts.reduce((a: number, b: number) => a + b, 0) / metrics.recentRtts.length
-                : 0
-        }));
+        const now = Date.now();
+
+        // Build devices array with session data
+        const devices = Array.from(this.deviceMetrics.entries()).map(([jid, metrics]) => {
+            // Calculate current session duration
+            const sessionDuration = metrics.sessionStartTime !== null
+                ? now - metrics.sessionStartTime
+                : 0;
+
+            // Check if we need to reset daily stats for a new day
+            const today = getTodayDateString();
+            if (metrics.dailyStats.date !== today) {
+                metrics.dailyStats = createEmptyDailyStats();
+            }
+
+            // Calculate live daily stats (including current session)
+            const liveDailyStats = { ...metrics.dailyStats };
+            if (metrics.sessionStartTime !== null) {
+                const currentSessionDuration = now - metrics.sessionStartTime;
+                if (metrics.state === 'Online' || metrics.state.includes('Online')) {
+                    liveDailyStats.onlineTime += currentSessionDuration;
+                } else if (metrics.state === 'Standby') {
+                    liveDailyStats.standbyTime += currentSessionDuration;
+                } else if (metrics.state === 'OFFLINE') {
+                    liveDailyStats.offlineTime += currentSessionDuration;
+                }
+            }
+
+            return {
+                jid,
+                state: metrics.state,
+                rtt: metrics.lastRtt,
+                avg: metrics.recentRtts.length > 0
+                    ? metrics.recentRtts.reduce((a: number, b: number) => a + b, 0) / metrics.recentRtts.length
+                    : 0,
+                sessionDuration,
+                sessionStartTime: metrics.sessionStartTime,
+                stateHistory: metrics.stateHistory,
+                dailyStats: liveDailyStats
+            };
+        });
 
         // Calculate global stats for backward compatibility
         const globalMedian = this.calculateGlobalMedian();

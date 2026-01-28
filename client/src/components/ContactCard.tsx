@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
-import { Square, Activity, Wifi, Smartphone, Monitor, MessageCircle } from 'lucide-react';
+import { Square, Activity, Wifi, Smartphone, Monitor, MessageCircle, Clock, TrendingUp } from 'lucide-react';
 import clsx from 'clsx';
 
 type Platform = 'whatsapp' | 'signal';
@@ -14,11 +14,59 @@ interface TrackerData {
     timestamp: number;
 }
 
+interface StateTransition {
+    state: string;
+    timestamp: number;
+    duration?: number;
+}
+
+interface DailyStats {
+    onlineTime: number;
+    standbyTime: number;
+    offlineTime: number;
+    sessionCount: number;
+    date: string;
+}
+
 interface DeviceInfo {
     jid: string;
     state: string;
     rtt: number;
     avg: number;
+    sessionDuration?: number;
+    sessionStartTime?: number | null;
+    stateHistory?: StateTransition[];
+    dailyStats?: DailyStats;
+}
+
+/**
+ * Format milliseconds to human-readable duration
+ */
+function formatDuration(ms: number): string {
+    if (ms < 0) ms = 0;
+    const seconds = Math.floor(ms / 1000);
+    const minutes = Math.floor(seconds / 60);
+    const hours = Math.floor(minutes / 60);
+
+    if (hours > 0) {
+        const remainingMins = minutes % 60;
+        return `${hours}h ${remainingMins}m`;
+    } else if (minutes > 0) {
+        const remainingSecs = seconds % 60;
+        return `${minutes}m ${remainingSecs}s`;
+    } else {
+        return `${seconds}s`;
+    }
+}
+
+/**
+ * Get state color for timeline
+ */
+function getStateColor(state: string): string {
+    if (state === 'OFFLINE') return '#ef4444'; // red
+    if (state === 'Online' || state.includes('Online')) return '#22c55e'; // green
+    if (state === 'Standby') return '#eab308'; // yellow
+    return '#9ca3af'; // gray for calibrating
 }
 
 interface ContactCardProps {
@@ -52,6 +100,32 @@ export function ContactCard({
             devices.find(d => d.state.includes('Online'))?.state ||
             devices[0].state)
         : 'Unknown';
+
+    // Get the first device's session data (primary device)
+    const primaryDevice = devices[0];
+    const sessionStartTime = primaryDevice?.sessionStartTime;
+    const stateHistory = primaryDevice?.stateHistory || [];
+    const dailyStats = primaryDevice?.dailyStats;
+
+    // Live session timer - updates every second
+    const [liveSessionDuration, setLiveSessionDuration] = useState(0);
+
+    useEffect(() => {
+        if (sessionStartTime === null || sessionStartTime === undefined) {
+            setLiveSessionDuration(0);
+            return;
+        }
+
+        // Update immediately
+        setLiveSessionDuration(Date.now() - sessionStartTime);
+
+        // Update every second
+        const interval = setInterval(() => {
+            setLiveSessionDuration(Date.now() - sessionStartTime);
+        }, 1000);
+
+        return () => clearInterval(interval);
+    }, [sessionStartTime]);
 
     // Blur phone number in privacy mode
     const blurredNumber = privacyMode ? displayNumber.replace(/\d/g, '•') : displayNumber;
@@ -111,7 +185,7 @@ export function ContactCard({
 
                         <h4 className="text-xl font-bold text-gray-900 mb-1">{blurredNumber}</h4>
 
-                        <div className="flex items-center gap-2 mb-4">
+                        <div className="flex items-center gap-2 mb-2">
                             <span className={clsx(
                                 "px-3 py-1 rounded-full text-sm font-medium",
                                 currentStatus === 'OFFLINE' ? "bg-red-100 text-red-700" :
@@ -121,6 +195,18 @@ export function ContactCard({
                                 {currentStatus}
                             </span>
                         </div>
+
+                        {/* Session Duration Timer */}
+                        {sessionStartTime !== null && sessionStartTime !== undefined && (
+                            <div className="flex items-center justify-center gap-2 mb-4 text-lg font-mono">
+                                <Clock size={18} className={clsx(
+                                    currentStatus === 'OFFLINE' ? "text-red-500" :
+                                        currentStatus.includes('Online') ? "text-green-500" :
+                                            currentStatus === 'Standby' ? "text-yellow-500" : "text-gray-500"
+                                )} />
+                                <span className="font-semibold">{formatDuration(liveSessionDuration)}</span>
+                            </div>
+                        )}
 
                         <div className="w-full pt-4 border-t border-gray-100 space-y-2">
                             <div className="flex justify-between items-center text-sm text-gray-600">
@@ -157,6 +243,42 @@ export function ContactCard({
                                 </div>
                             </div>
                         )}
+
+                        {/* Daily Activity Stats */}
+                        {dailyStats && (
+                            <div className="w-full pt-4 border-t border-gray-100 mt-4">
+                                <h5 className="text-xs font-semibold text-gray-500 uppercase mb-2 flex items-center gap-1">
+                                    <TrendingUp size={12} /> Today's Activity
+                                </h5>
+                                <div className="space-y-2">
+                                    <div className="flex justify-between items-center text-xs">
+                                        <span className="flex items-center gap-1">
+                                            <span className="w-2 h-2 rounded-full bg-green-500"></span>
+                                            Online
+                                        </span>
+                                        <span className="font-medium">{formatDuration(dailyStats.onlineTime)}</span>
+                                    </div>
+                                    <div className="flex justify-between items-center text-xs">
+                                        <span className="flex items-center gap-1">
+                                            <span className="w-2 h-2 rounded-full bg-yellow-500"></span>
+                                            Standby
+                                        </span>
+                                        <span className="font-medium">{formatDuration(dailyStats.standbyTime)}</span>
+                                    </div>
+                                    <div className="flex justify-between items-center text-xs">
+                                        <span className="flex items-center gap-1">
+                                            <span className="w-2 h-2 rounded-full bg-red-500"></span>
+                                            Offline
+                                        </span>
+                                        <span className="font-medium">{formatDuration(dailyStats.offlineTime)}</span>
+                                    </div>
+                                    <div className="flex justify-between items-center text-xs pt-1 border-t border-gray-100">
+                                        <span>Sessions</span>
+                                        <span className="font-medium">{dailyStats.sessionCount}</span>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
                     </div>
 
                     {/* Metrics & Chart */}
@@ -177,6 +299,51 @@ export function ContactCard({
                             </div>
                         </div>
 
+                        {/* State Timeline Bar */}
+                        {stateHistory.length > 1 && (
+                            <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-200">
+                                <h5 className="text-sm font-medium text-gray-500 mb-3">Activity Timeline</h5>
+                                <div className="flex h-6 rounded-lg overflow-hidden bg-gray-100">
+                                    {(() => {
+                                        // Calculate total duration of all states
+                                        const now = Date.now();
+                                        const historyWithDurations = stateHistory.map((entry, idx) => {
+                                            const nextEntry = stateHistory[idx + 1];
+                                            const duration = nextEntry
+                                                ? nextEntry.timestamp - entry.timestamp
+                                                : now - entry.timestamp;
+                                            return { ...entry, calculatedDuration: duration };
+                                        });
+
+                                        const totalDuration = historyWithDurations.reduce((sum, e) => sum + e.calculatedDuration, 0);
+                                        if (totalDuration === 0) return null;
+
+                                        return historyWithDurations.map((entry, idx) => {
+                                            const percentage = (entry.calculatedDuration / totalDuration) * 100;
+                                            if (percentage < 0.5) return null; // Skip very tiny segments
+                                            return (
+                                                <div
+                                                    key={idx}
+                                                    className="h-full transition-all duration-300"
+                                                    style={{
+                                                        width: `${percentage}%`,
+                                                        backgroundColor: getStateColor(entry.state),
+                                                        minWidth: '2px'
+                                                    }}
+                                                    title={`${entry.state}: ${formatDuration(entry.calculatedDuration)}`}
+                                                />
+                                            );
+                                        });
+                                    })()}
+                                </div>
+                                <div className="flex justify-between mt-2 text-xs text-gray-400">
+                                    <span>{stateHistory.length > 0 ? new Date(stateHistory[0].timestamp).toLocaleTimeString() : ''}</span>
+                                    <span>{stateHistory.length} transitions</span>
+                                    <span>Now</span>
+                                </div>
+                            </div>
+                        )}
+
                         {/* Chart */}
                         <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 h-[300px]">
                             <h5 className="text-sm font-medium text-gray-500 mb-4">RTT History & Threshold</h5>
@@ -186,7 +353,7 @@ export function ContactCard({
                                     <XAxis dataKey="timestamp" hide />
                                     <YAxis domain={['auto', 'auto']} />
                                     <Tooltip
-                                        labelFormatter={(t: number) => new Date(t).toLocaleTimeString()}
+                                        labelFormatter={(label) => new Date(Number(label)).toLocaleTimeString()}
                                         contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
                                     />
                                     <Line type="monotone" dataKey="avg" stroke="#3b82f6" strokeWidth={2} dot={false} name="Avg RTT" isAnimationActive={false} />

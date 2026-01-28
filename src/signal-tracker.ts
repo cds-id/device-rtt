@@ -9,12 +9,55 @@ import WebSocket from 'ws';
 
 export type ProbeMethod = 'reaction' | 'message';
 
+/**
+ * State transition record for activity timeline
+ */
+export interface StateTransition {
+    state: string;
+    timestamp: number;
+    duration?: number;  // Filled when state ends (milliseconds)
+}
+
+/**
+ * Daily activity statistics
+ */
+export interface DailyStats {
+    onlineTime: number;        // Total milliseconds online today
+    standbyTime: number;       // Total milliseconds standby today
+    offlineTime: number;       // Total milliseconds offline today
+    sessionCount: number;      // Number of online sessions today
+    date: string;              // Date string (YYYY-MM-DD)
+}
+
+/**
+ * Get today's date string in YYYY-MM-DD format
+ */
+function getTodayDateString(): string {
+    return new Date().toISOString().split('T')[0];
+}
+
+/**
+ * Create fresh daily stats for a new day
+ */
+function createEmptyDailyStats(): DailyStats {
+    return {
+        onlineTime: 0,
+        standbyTime: 0,
+        offlineTime: 0,
+        sessionCount: 0,
+        date: getTodayDateString()
+    };
+}
+
 interface DeviceMetrics {
     rttHistory: number[];
     recentRtts: number[];
     state: string;
     lastRtt: number;
     lastUpdate: number;
+    sessionStartTime: number | null;    // When current state started
+    stateHistory: StateTransition[];    // History of state changes (last 100)
+    dailyStats: DailyStats;             // Daily aggregated statistics
 }
 
 // JSON-RPC message format for receipts
@@ -336,33 +379,103 @@ export class SignalTracker {
     }
 
     private markDeviceOffline(identifier: string, timeout: number) {
+        const now = Date.now();
+
         if (!this.deviceMetrics.has(identifier)) {
             this.deviceMetrics.set(identifier, {
                 rttHistory: [],
                 recentRtts: [],
                 state: 'OFFLINE',
                 lastRtt: timeout,
-                lastUpdate: Date.now()
+                lastUpdate: now,
+                sessionStartTime: now,
+                stateHistory: [{ state: 'OFFLINE', timestamp: now }],
+                dailyStats: createEmptyDailyStats()
             });
         } else {
             const metrics = this.deviceMetrics.get(identifier)!;
+            const previousState = metrics.state;
+
+            // Record state transition if state changed
+            if (previousState !== 'OFFLINE') {
+                this.recordStateTransition(identifier, 'OFFLINE');
+            }
+
             metrics.state = 'OFFLINE';
             metrics.lastRtt = timeout;
-            metrics.lastUpdate = Date.now();
+            metrics.lastUpdate = now;
         }
 
         logger.info(`Device ${identifier} marked as OFFLINE (no receipt after ${timeout}ms)`);
         this.sendUpdate();
     }
 
+    /**
+     * Record a state transition and update daily stats
+     */
+    private recordStateTransition(identifier: string, newState: string) {
+        const metrics = this.deviceMetrics.get(identifier);
+        if (!metrics) return;
+
+        const now = Date.now();
+        const previousState = metrics.state;
+
+        // Check if we need to reset daily stats for a new day
+        const today = getTodayDateString();
+        if (metrics.dailyStats.date !== today) {
+            metrics.dailyStats = createEmptyDailyStats();
+        }
+
+        // Calculate duration of previous state and update daily stats
+        if (metrics.sessionStartTime !== null) {
+            const duration = now - metrics.sessionStartTime;
+
+            // Update the duration of the last state in history
+            if (metrics.stateHistory.length > 0) {
+                metrics.stateHistory[metrics.stateHistory.length - 1].duration = duration;
+            }
+
+            // Add to daily totals based on previous state
+            if (previousState === 'Online' || previousState.includes('Online')) {
+                metrics.dailyStats.onlineTime += duration;
+            } else if (previousState === 'Standby') {
+                metrics.dailyStats.standbyTime += duration;
+            } else if (previousState === 'OFFLINE') {
+                metrics.dailyStats.offlineTime += duration;
+            }
+        }
+
+        // Count new online session
+        if ((newState === 'Online' || newState.includes('Online')) &&
+            previousState !== 'Online' && !previousState.includes('Online')) {
+            metrics.dailyStats.sessionCount++;
+        }
+
+        // Record the new state transition
+        metrics.stateHistory.push({ state: newState, timestamp: now });
+
+        // Limit history to 100 entries
+        if (metrics.stateHistory.length > 100) {
+            metrics.stateHistory.shift();
+        }
+
+        // Update session start time
+        metrics.sessionStartTime = now;
+    }
+
     private addMeasurementForDevice(identifier: string, rtt: number) {
+        const now = Date.now();
+
         if (!this.deviceMetrics.has(identifier)) {
             this.deviceMetrics.set(identifier, {
                 rttHistory: [],
                 recentRtts: [],
                 state: 'Calibrating...',
                 lastRtt: rtt,
-                lastUpdate: Date.now()
+                lastUpdate: now,
+                sessionStartTime: now,
+                stateHistory: [{ state: 'Calibrating...', timestamp: now }],
+                dailyStats: createEmptyDailyStats()
             });
         }
 
@@ -397,6 +510,8 @@ export class SignalTracker {
         const metrics = this.deviceMetrics.get(identifier);
         if (!metrics) return;
 
+        const previousState = metrics.state;
+
         if (metrics.state === 'OFFLINE') {
             if (metrics.lastRtt <= 5000 && metrics.recentRtts.length > 0) {
                 logger.debug(`Device ${identifier} came back online (RTT: ${metrics.lastRtt}ms)`);
@@ -409,6 +524,7 @@ export class SignalTracker {
 
         let median = 0;
         let threshold = 0;
+        let newState = metrics.state;
 
         if (this.globalRttHistory.length >= 3) {
             const sorted = [...this.globalRttHistory].sort((a, b) => a - b);
@@ -417,27 +533,66 @@ export class SignalTracker {
             threshold = median * 0.9;
 
             if (movingAvg < threshold) {
-                metrics.state = 'Online';
+                newState = 'Online';
             } else {
-                metrics.state = 'Standby';
+                newState = 'Standby';
             }
         } else {
-            metrics.state = 'Calibrating...';
+            newState = 'Calibrating...';
         }
+
+        // Record state transition if state changed
+        if (newState !== previousState) {
+            this.recordStateTransition(identifier, newState);
+        }
+
+        metrics.state = newState;
 
         const stateColor = metrics.state === 'Online' ? '🟢' : metrics.state === 'Standby' ? '🟡' : '⚪';
         logger.info(`${stateColor} ${identifier}: ${metrics.state} (RTT: ${metrics.lastRtt}ms, Avg: ${movingAvg.toFixed(0)}ms)`);
     }
 
     private sendUpdate() {
-        const devices = Array.from(this.deviceMetrics.entries()).map(([id, metrics]) => ({
-            jid: id,
-            state: metrics.state,
-            rtt: metrics.lastRtt,
-            avg: metrics.recentRtts.length > 0
-                ? metrics.recentRtts.reduce((a, b) => a + b, 0) / metrics.recentRtts.length
-                : 0
-        }));
+        const now = Date.now();
+
+        const devices = Array.from(this.deviceMetrics.entries()).map(([id, metrics]) => {
+            // Calculate current session duration
+            const sessionDuration = metrics.sessionStartTime !== null
+                ? now - metrics.sessionStartTime
+                : 0;
+
+            // Check if we need to reset daily stats for a new day
+            const today = getTodayDateString();
+            if (metrics.dailyStats.date !== today) {
+                metrics.dailyStats = createEmptyDailyStats();
+            }
+
+            // Calculate live daily stats (including current session)
+            const liveDailyStats = { ...metrics.dailyStats };
+            if (metrics.sessionStartTime !== null) {
+                const currentSessionDuration = now - metrics.sessionStartTime;
+                if (metrics.state === 'Online' || metrics.state.includes('Online')) {
+                    liveDailyStats.onlineTime += currentSessionDuration;
+                } else if (metrics.state === 'Standby') {
+                    liveDailyStats.standbyTime += currentSessionDuration;
+                } else if (metrics.state === 'OFFLINE') {
+                    liveDailyStats.offlineTime += currentSessionDuration;
+                }
+            }
+
+            return {
+                jid: id,
+                state: metrics.state,
+                rtt: metrics.lastRtt,
+                avg: metrics.recentRtts.length > 0
+                    ? metrics.recentRtts.reduce((a, b) => a + b, 0) / metrics.recentRtts.length
+                    : 0,
+                sessionDuration,
+                sessionStartTime: metrics.sessionStartTime,
+                stateHistory: metrics.stateHistory,
+                dailyStats: liveDailyStats
+            };
+        });
 
         const globalMedian = this.calculateGlobalMedian();
         const globalThreshold = globalMedian * 0.9;
